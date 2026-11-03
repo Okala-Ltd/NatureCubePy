@@ -9,17 +9,16 @@ eDNA records, and timestamps.
 
 import collections
 import math
+import mimetypes
 import os
 import shutil
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Literal
-from urllib.parse import urlsplit, urlunsplit
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections.abc import Iterator
-import httpx
-import pandas as pd
-from typing import Any, Callable, Iterator, TypeVar
+from pathlib import Path
+from typing import Any, Callable, Literal, TypeVar
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import geopandas as gpd
 import httpx
@@ -37,6 +36,7 @@ from naturecubepy.schema import (
     MediaTimestampUpdate,
     SPECIES_OBS_CORE_COLUMNS,
     STATION_LOOKUP_COLUMNS,
+    SignedURLResponse,
     SpeciesTable,
     StationResponseAPI,
     TimestampUpdateResponse,
@@ -496,6 +496,32 @@ def _retry_after_seconds(response: httpx.Response, attempt: int) -> float:
     return MEDIA_RATE_LIMIT_FALLBACK_SECONDS * (1 + 0.5 * attempt)
 
 
+def _taxonomic_query_params(
+    *,
+    species: str | None = None,
+    genus: str | None = None,
+    family: str | None = None,
+    order: str | None = None,
+    class_: str | None = None,
+) -> dict[str, str]:
+    """Build API taxonomy query params, dropping unset/blank values."""
+    raw = {
+        "species": species,
+        "genus": genus,
+        "family": family,
+        "order": order,
+        "class_": class_,
+    }
+    params: dict[str, str] = {}
+    for key, value in raw.items():
+        if value is None:
+            continue
+        cleaned = str(value).strip()
+        if cleaned:
+            params[key] = cleaned
+    return params
+
+
 def _post_media_page(
     url: str,
     *,
@@ -505,14 +531,17 @@ def _post_media_page(
     after_segment_record_id: int | None = None,
     timeout: float = MEDIA_PAGE_TIMEOUT,
     on_retry: Callable[[str], None] | None = None,
+    query_params: dict[str, str] | None = None,
 ) -> httpx.Response:
     """POST a media page with retries for HTTP 429 rate limits."""
-    params: dict[str, int] = {"limit": min(limit, 1000)}
+    params: dict[str, int | str] = {"limit": min(limit, 1000)}
     # Prefer keyset pagination when available: constant-time pages vs deep OFFSET.
     if after_segment_record_id is not None:
         params["after_segment_record_id"] = int(after_segment_record_id)
     else:
         params["offset"] = offset
+    if query_params:
+        params.update(query_params)
 
     for attempt in range(MEDIA_MAX_RETRIES + 1):
         _wait_for_media_rate_limit()
@@ -547,6 +576,11 @@ def fetch_media_assets_page(
     offset: int = 0,
     after_segment_record_id: int | None = None,
     on_retry: Callable[[str], None] | None = None,
+    species: str | None = None,
+    genus: str | None = None,
+    family: str | None = None,
+    order: str | None = None,
+    class_: str | None = None,
 ) -> tuple[list[MediaRecordAPIFlat], int | None]:
     response = _post_media_page(
         f"{hdr.root}getMediaAssets/{datatype}/{hdr.key}",
@@ -555,6 +589,9 @@ def fetch_media_assets_page(
         offset=offset,
         after_segment_record_id=after_segment_record_id,
         on_retry=on_retry,
+        query_params=_taxonomic_query_params(
+            species=species, genus=genus, family=family, order=order, class_=class_
+        ),
     )
     payload = response.json()
     return [MediaRecordAPIFlat.model_validate(row) for row in extract_rows_from_payload(payload)], extract_total_count(payload)
@@ -610,7 +647,9 @@ def _iter_pages(
     chunk_size: int,
     bar: _ProgressBar | None = None,
     on_rows: Callable[[int], None] | None = None,
+    fetch_kwargs: dict[str, Any] | None = None,
 ) -> Iterator[T]:
+    extra_kwargs: dict[str, Any] = dict(fetch_kwargs or {})
     notify = bar.notice if bar is not None else None
 
     for chunk_start in range(0, len(psr_ids), chunk_size):
@@ -629,6 +668,7 @@ def _iter_pages(
                     offset=offset,
                     after_segment_record_id=after_segment_record_id if use_keyset else None,
                     on_retry=notify,
+                    **extra_kwargs,
                 )
             except httpx.TimeoutException:
                 if len(chunk) <= 1:
@@ -653,6 +693,7 @@ def _iter_pages(
                                     after_segment_record_id if use_keyset else None
                                 ),
                                 on_retry=notify,
+                                **extra_kwargs,
                             )
                             retried = True
                             break
@@ -664,10 +705,12 @@ def _iter_pages(
                     mid = max(1, len(chunk) // 2)
                     yield from _iter_pages(fetch_page, hdr, datatype, chunk[:mid],
                                            page_size=page_size, chunk_size=chunk_size,
-                                           bar=bar, on_rows=on_rows)
+                                           bar=bar, on_rows=on_rows,
+                                           fetch_kwargs=extra_kwargs)
                     yield from _iter_pages(fetch_page, hdr, datatype, chunk[mid:],
                                            page_size=page_size, chunk_size=chunk_size,
-                                           bar=bar, on_rows=on_rows)
+                                           bar=bar, on_rows=on_rows,
+                                           fetch_kwargs=extra_kwargs)
                     break
 
             if not rows:
@@ -708,6 +751,7 @@ def _iter_pages_parallel(
     chunk_size: int,
     max_workers: int,
     total_rows: int | None = None,
+    fetch_kwargs: dict[str, Any] | None = None,
 ) -> Iterator[T]:
     """Fetch chunks concurrently across stations, preserving input order.
 
@@ -748,7 +792,7 @@ def _iter_pages_parallel(
                 yield from _iter_pages(
                     fetch_page, hdr, datatype, chunk,
                     page_size=page_size, chunk_size=chunk_size,
-                    bar=bar, on_rows=on_rows,
+                    bar=bar, on_rows=on_rows, fetch_kwargs=fetch_kwargs,
                 )
                 chunk_done()
             return
@@ -758,7 +802,7 @@ def _iter_pages_parallel(
                 _iter_pages(
                     fetch_page, hdr, datatype, chunk,
                     page_size=page_size, chunk_size=chunk_size,
-                    bar=bar, on_rows=on_rows,
+                    bar=bar, on_rows=on_rows, fetch_kwargs=fetch_kwargs,
                 )
             )
 
@@ -787,11 +831,19 @@ def iter_media_assets(
     chunk_size: int = 1,
     max_workers: int = MEDIA_MAX_WORKERS,
     total_rows: int | None = None,
+    species: str | None = None,
+    genus: str | None = None,
+    family: str | None = None,
+    order: str | None = None,
+    class_: str | None = None,
 ) -> Iterator[MediaRecordAPIFlat]:
     yield from _iter_pages_parallel(
         fetch_media_assets_page, hdr, datatype, normalise_psr_ids(psr_ids),
         page_size=page_size, chunk_size=chunk_size, max_workers=max_workers,
         total_rows=total_rows,
+        fetch_kwargs=_taxonomic_query_params(
+            species=species, genus=genus, family=family, order=order, class_=class_
+        ),
     )
 
 
@@ -823,8 +875,13 @@ def get_media_assets(
     page_size: int = 1000,
     chunk_size: int = 1,
     max_workers: int = MEDIA_MAX_WORKERS,
+    species: str | None = None,
+    genus: str | None = None,
+    family: str | None = None,
+    order: str | None = None,
+    class_: str | None = None,
 ) -> list[MediaRecordAPIFlat]:
-    return list(iter_media_assets(hdr, datatype, psr_ids, page_size=page_size, chunk_size=chunk_size, max_workers=max_workers))
+    return list(iter_media_assets(hdr, datatype, psr_ids, page_size=page_size, chunk_size=chunk_size, max_workers=max_workers, species=species, genus=genus, family=family, order=order, class_=class_))
 
 def get_media_segments(
     hdr: AuthHeaders,
@@ -846,10 +903,15 @@ def get_media_assets_df(
     chunk_size: int = 1,
     max_workers: int = MEDIA_MAX_WORKERS,
     total_rows: int | None = None,
+    species: str | None = None,
+    genus: str | None = None,
+    family: str | None = None,
+    order: str | None = None,
+    class_: str | None = None,
 ) -> pd.DataFrame:
     return pd.DataFrame(
         row.model_dump()
-        for row in iter_media_assets(hdr, datatype, psr_ids, page_size=page_size, chunk_size=chunk_size, max_workers=max_workers, total_rows=total_rows)
+        for row in iter_media_assets(hdr, datatype, psr_ids, page_size=page_size, chunk_size=chunk_size, max_workers=max_workers, total_rows=total_rows, species=species, genus=genus, family=family, order=order, class_=class_)
     )
 
 def get_media_segments_df(
@@ -1098,22 +1160,48 @@ def _exclude_blank_segments(df: pd.DataFrame) -> pd.DataFrame:
     return df[df["blank"] != True]  # noqa: E712
 
 
+def _camera_trap_datatypes(
+    data_type: Literal["image", "video", "all"] | None,
+) -> list[Literal["image", "video"]]:
+    """Normalise a camera-trap ``data_type`` filter to the datatypes to fetch."""
+    if data_type is None or data_type == "all":
+        return ["image", "video"]
+    if data_type in ("image", "video"):
+        return [data_type]
+    raise ValueError(
+        f"data_type must be 'image', 'video', or 'all' (got {data_type!r})"
+    )
+
+
 def get_camera_trap_data(
     hdr: AuthHeaders,
     include_iucn_status: bool = False,
+    data_type: Literal["image", "video", "all"] | None = "all",
+    species: str | None = None,
+    genus: str | None = None,
+    family: str | None = None,
+    order: str | None = None,
+    class_: str | None = None,
 ) -> pd.DataFrame:
     """Retrieve camera trap species observations with station locations.
 
-    Both image and video camera trap data are always returned together.
-    Stations are fetched in parallel (one station ID per request, a few workers)
-    using the same media downloader as audio observations.
+    By default both image and video are returned, for all species. Pass
+    ``data_type="image"`` or ``data_type="video"`` to fetch only that media
+    kind, and/or a taxonomic filter (e.g. ``species="Gorilla gorilla"``) to
+    fetch only matching segments server-side instead of downloading the whole
+    project and filtering locally. Unfiltered fetches use parallel
+    single-station requests; filtered fetches are batched into a single
+    request per datatype across all stations, since the API can apply the
+    taxonomy filter to the whole station list at once.
 
     Fetches media assets (which already include AI/human labels and
     verification flags) and joins station coordinates. Matches the dashboard
     CSV export: unlabelled segments are kept (null label columns) but
     reviewer-marked blank segments (``blank=True``) are excluded. Image and
     video are fetched as separate passes so a failure in one datatype does not
-    discard the other.
+    discard the other. When a taxonomic filter is given, only labelled
+    segments matching it are returned (unlabelled/blank segments are excluded
+    by the API filter).
 
     Parameters
     ----------
@@ -1121,6 +1209,14 @@ def get_camera_trap_data(
         Authentication context returned by :func:`auth_headers`.
     include_iucn_status:
         If ``True``, add an ``iucn_redlist_status`` column joined on ``species``.
+    data_type:
+        ``"image"``, ``"video"``, or ``"all"`` (default) for both.
+    species:
+        Only return this species, e.g. ``"Gorilla gorilla"`` (server-side).
+    genus, family, order, class_:
+        Broader taxonomic filters (server-side). If several are given, the
+        API applies only the most specific one
+        (species > genus > family > order > class).
 
     Returns
     -------
@@ -1131,19 +1227,40 @@ def get_camera_trap_data(
     Examples
     --------
     >>> df = get_camera_trap_data(hdr)  # doctest: +SKIP
+    >>> images = get_camera_trap_data(hdr, data_type="image")  # doctest: +SKIP
+    >>> videos = get_camera_trap_data(hdr, data_type="video")  # doctest: +SKIP
+    >>> gorillas = get_camera_trap_data(hdr, species="Gorilla gorilla")  # doctest: +SKIP
+    >>> gorilla_images = get_camera_trap_data(  # doctest: +SKIP
+    ...     hdr, data_type="image", species="Gorilla gorilla"
+    ... )
     >>> df = get_camera_trap_data(hdr, include_iucn_status=True)  # doctest: +SKIP
     >>> sorted(df["data_type"].unique())
     ['image', 'video']
     """
-    stations = get_station_info(hdr, "camera")
+    datatypes = _camera_trap_datatypes(data_type)
+    taxonomic_params = _taxonomic_query_params(
+        species=species, genus=genus, family=family, order=order, class_=class_
+    )
+    # Fetch stations only for the datatypes actually needed, in parallel.
+    # Each getStations call carries seconds of fixed API overhead, so
+    # fetching e.g. image stations for a video-only pull is pure waste.
+    if len(datatypes) == 1:
+        station_frames = [fetch_station_features(hdr, datatypes[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=len(datatypes)) as executor:
+            station_frames = list(
+                executor.map(lambda dt: fetch_station_features(hdr, dt), datatypes)
+            )
+    stations_by_datatype = dict(zip(datatypes, station_frames))
+
     frames: list[pd.DataFrame] = []
     errors: list[str] = []
 
-    for datatype in ["image", "video"]:
-        scoped_stations = stations
-        if "data_type" in stations.columns:
-            scoped_stations = stations[
-                stations["data_type"].astype(str).str.strip().str.lower() == datatype
+    for datatype in datatypes:
+        scoped_stations = stations_by_datatype[datatype]
+        if "data_type" in scoped_stations.columns:
+            scoped_stations = scoped_stations[
+                scoped_stations["data_type"].astype(str).str.strip().str.lower() == datatype
             ]
         station_lookup = build_station_lookup(scoped_stations, datatype)
         if station_lookup.empty:
@@ -1151,14 +1268,35 @@ def get_camera_trap_data(
 
         psr_ids = station_lookup["project_system_record_id"].tolist()
         total_rows = None
-        if "record_count" in scoped_stations.columns:
+        # record_count is the unfiltered per-station total, so it would
+        # overstate the progress bar when a taxonomic filter is applied.
+        if not taxonomic_params and "record_count" in scoped_stations.columns:
             counts = pd.to_numeric(scoped_stations["record_count"], errors="coerce").fillna(0)
             total_rows = int(counts.sum()) or None
 
         try:
-            # Parallel single-station requests via get_media_assets_df; no inter-
-            # station sleep. getMediaAssets already outer-joins labels.
-            media_df = get_media_assets_df(hdr, datatype, psr_ids, total_rows=total_rows)
+            # Unfiltered: parallel single-station requests via
+            # get_media_assets_df; no inter-station sleep. getMediaAssets
+            # already outer-joins labels.
+            # Filtered: batch all stations into ONE request per datatype.
+            # The API applies the taxonomy filter across the whole PSR list,
+            # so per-station requests would just repeat the filtered scan
+            # once per station (e.g. 18 requests for a species recorded at
+            # a single station) and return mostly empty pages.
+            if taxonomic_params:
+                media_df = get_media_assets_df(
+                    hdr,
+                    datatype,
+                    psr_ids,
+                    total_rows=total_rows,
+                    chunk_size=max(1, len(psr_ids)),
+                    max_workers=1,
+                    **taxonomic_params,
+                )
+            else:
+                media_df = get_media_assets_df(
+                    hdr, datatype, psr_ids, total_rows=total_rows
+                )
             if media_df.empty:
                 continue
             media_df = resolve_psr_id_column(media_df)
@@ -1186,10 +1324,265 @@ def get_camera_trap_data(
 
     result = pd.concat(frames, ignore_index=True, sort=False)
     result = _exclude_blank_segments(result)
+    if taxonomic_params:
+        # Safety net: older API deployments ignore unknown taxonomy query
+        # params and return everything. Enforce the most specific filter
+        # locally so callers always get only what they asked for (no-op
+        # when the API already filtered server-side).
+        result = _apply_taxonomic_filter(result, taxonomic_params)
     if include_iucn_status:
         result = enrich_with_iucn_status(result, build_iucn_map(hdr))
     return result
 
+
+def _apply_taxonomic_filter(
+    df: pd.DataFrame, taxonomic_params: dict[str, str]
+) -> pd.DataFrame:
+    """Filter rows to the most specific taxonomy param (mirrors API logic)."""
+    # API taxonomic_filter precedence: species > genus > family > order > class.
+    column_by_param = {
+        "species": "species",
+        "genus": "genus",
+        "family": "family",
+        "order": "order",
+        "class_": "class",
+    }
+    for param, column in column_by_param.items():
+        value = taxonomic_params.get(param)
+        if value is None:
+            continue
+        if column not in df.columns:
+            # Serialised class column is sometimes named ``class_``.
+            column = "class_" if param == "class_" and "class_" in df.columns else column
+        if column not in df.columns:
+            return df
+        mask = df[column] == value
+        if hasattr(mask, "fillna"):
+            mask = mask.fillna(False)
+        return df[mask.astype(bool)]
+    return df
+
+
+# ---------------------------------------------------------------------------
+# Media file URLs / downloads
+# ---------------------------------------------------------------------------
+
+_DEFAULT_EXT_BY_DATATYPE: dict[str, str] = {
+    "image": ".jpg",
+    "video": ".mp4",
+    "audio": ".mp3",
+    "eDNA": ".bin",
+}
+
+
+def _normalise_segment_record_ids(
+    segment_record_ids: list[int] | pd.Series | pd.Index,
+) -> list[int]:
+    """Coerce segment IDs to a de-duplicated list of ints, preserving order."""
+    if hasattr(segment_record_ids, "tolist"):
+        values = segment_record_ids.tolist()
+    else:
+        values = list(segment_record_ids)
+
+    seen: set[int] = set()
+    out: list[int] = []
+    for value in values:
+        if value is None or (isinstance(value, float) and math.isnan(value)):
+            continue
+        seg_id = int(value)
+        if seg_id in seen:
+            continue
+        seen.add(seg_id)
+        out.append(seg_id)
+    return out
+
+
+def _extension_from_url_or_type(
+    signed_url: str,
+    *,
+    content_type: str | None,
+    data_type: str | None,
+) -> str:
+    """Pick a file extension from Content-Type, URL path, or media data_type."""
+    if content_type:
+        mime = content_type.split(";", 1)[0].strip().lower()
+        guessed = mimetypes.guess_extension(mime)
+        if guessed == ".jpe":
+            guessed = ".jpg"
+        if guessed:
+            return guessed
+
+    path = unquote(urlsplit(signed_url).path)
+    suffix = Path(path).suffix
+    if suffix and len(suffix) <= 8:
+        return suffix.lower()
+
+    return _DEFAULT_EXT_BY_DATATYPE.get(str(data_type or "").strip(), ".bin")
+
+
+def get_media_url(
+    hdr: AuthHeaders,
+    segment_record_id: int,
+    *,
+    timeout: float = 60.0,
+) -> SignedURLResponse:
+    """Return a short-lived signed URL for one media segment.
+
+    Calls ``GET /getMediaURL/{segment_record_id}/{api_key}``. The returned
+    ``signed_url`` can be fetched directly from cloud storage (no API key on
+    that second request). URLs typically expire within a few minutes.
+
+    Parameters
+    ----------
+    hdr:
+        Authentication context returned by :func:`auth_headers`.
+    segment_record_id:
+        Segment record ID from media assets / camera-trap observation rows.
+    timeout:
+        HTTP timeout in seconds for the API request.
+
+    Returns
+    -------
+    SignedURLResponse
+        ``segment_record_id``, ``signed_url``, ``data_type``, and
+        ``media_masked``.
+
+    Examples
+    --------
+    >>> meta = get_media_url(hdr, segment_record_id=12345)  # doctest: +SKIP
+    >>> meta.signed_url  # doctest: +SKIP
+    """
+    url = f"{hdr.root}getMediaURL/{int(segment_record_id)}/{hdr.key}"
+    response = httpx.get(url, timeout=timeout)
+    response.raise_for_status()
+    return SignedURLResponse.model_validate(response.json())
+
+
+def get_camera_trap_images(
+    hdr: AuthHeaders,
+    segment_record_ids: list[int] | pd.Series | pd.Index,
+    *,
+    output_dir: str | Path | None = None,
+    max_workers: int = MEDIA_MAX_WORKERS,
+    timeout: float = 60.0,
+) -> pd.DataFrame:
+    """Resolve signed URLs (and optionally download files) for segment IDs.
+
+    For each ``segment_record_id``, calls :func:`get_media_url`, then — when
+    ``output_dir`` is set — downloads the media bytes from the signed URL to
+    ``{output_dir}/{segment_record_id}{ext}``.
+
+    Obtain IDs from camera-trap observation tables, e.g.::
+
+        cam = get_camera_trap_data(hdr, data_type="image")
+        lions = cam.loc[cam["species"] == "Panthera leo", "segment_record_id"]
+        files = get_camera_trap_images(hdr, lions, output_dir="lion_images")
+
+    Parameters
+    ----------
+    hdr:
+        Authentication context returned by :func:`auth_headers`.
+    segment_record_ids:
+        One or more segment record IDs (list, Series, or Index). Duplicates and
+        nulls are dropped.
+    output_dir:
+        If set, download each file into this directory and include a
+        ``local_path`` column. If ``None``, only signed URL metadata is
+        returned (files are not written).
+    max_workers:
+        Parallel workers for URL fetch / download. Defaults to the same cap
+        used by media asset pagination.
+    timeout:
+        Per-request HTTP timeout in seconds.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Columns: ``segment_record_id``, ``signed_url``, ``data_type``,
+        ``media_masked``, and ``local_path`` when ``output_dir`` is set. Failed
+        IDs appear with ``error`` set and null URL/path fields.
+
+    Examples
+    --------
+    >>> urls = get_camera_trap_images(hdr, [101, 102])  # doctest: +SKIP
+    >>> paths = get_camera_trap_images(  # doctest: +SKIP
+    ...     hdr, [101, 102], output_dir="camera_images"
+    ... )
+    """
+    ids = _normalise_segment_record_ids(segment_record_ids)
+    dest: Path | None = Path(output_dir) if output_dir is not None else None
+    columns = [
+        "segment_record_id",
+        "signed_url",
+        "data_type",
+        "media_masked",
+        "local_path",
+        "error",
+    ]
+    if dest is None:
+        columns = [c for c in columns if c != "local_path"]
+    if not ids:
+        return pd.DataFrame(columns=columns)
+
+    if dest is not None:
+        dest.mkdir(parents=True, exist_ok=True)
+
+    workers = max(1, min(int(max_workers), len(ids)))
+    bar = _ProgressBar("camera trap images", len(ids)) if len(ids) > 1 else None
+    rows: list[dict[str, Any]] = []
+
+    def _one(seg_id: int) -> dict[str, Any]:
+        row: dict[str, Any] = {
+            "segment_record_id": seg_id,
+            "signed_url": None,
+            "data_type": None,
+            "media_masked": None,
+            "local_path": None,
+            "error": None,
+        }
+        try:
+            meta = get_media_url(hdr, seg_id, timeout=timeout)
+            row["signed_url"] = meta.signed_url
+            row["data_type"] = meta.data_type
+            row["media_masked"] = bool(meta.media_masked)
+            if dest is None:
+                return row
+
+            file_response = httpx.get(
+                meta.signed_url, follow_redirects=True, timeout=timeout
+            )
+            file_response.raise_for_status()
+            ext = _extension_from_url_or_type(
+                meta.signed_url,
+                content_type=file_response.headers.get("content-type"),
+                data_type=meta.data_type,
+            )
+            target = dest / f"{seg_id}{ext}"
+            target.write_bytes(file_response.content)
+            row["local_path"] = str(target)
+            return row
+        except Exception as exc:  # noqa: BLE001 - surface per-id failures in frame
+            row["error"] = str(exc)
+            return row
+
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(_one, seg_id): seg_id for seg_id in ids}
+            for future in as_completed(futures):
+                rows.append(future.result())
+                if bar is not None:
+                    bar.advance()
+    finally:
+        if bar is not None:
+            bar.close()
+
+    frame = pd.DataFrame(rows)
+    # Restore caller order (as_completed is nondeterministic).
+    order = {seg_id: i for i, seg_id in enumerate(ids)}
+    frame["_ord"] = frame["segment_record_id"].map(order)
+    frame = frame.sort_values("_ord", kind="mergesort").drop(columns=["_ord"])
+    frame = frame.reindex(columns=columns).reset_index(drop=True)
+    return frame
 
 
 def get_audio_observation_data(

@@ -133,6 +133,17 @@ class AuthHeaders(BaseModel):
     root: str = Field(..., description="Base URL for the API")
 
 
+class SignedURLResponse(BaseModel):
+    """Short-lived GCS signed URL for a media segment (``getMediaURL``)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    segment_record_id: int
+    signed_url: str
+    data_type: DataTypes
+    media_masked: bool | None = False
+
+
 # ============================================================
 # Pagination & Base Schemas
 # ============================================================
