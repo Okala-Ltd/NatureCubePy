@@ -175,7 +175,15 @@ def load_project_data(
 
         if station_frames:
             stations = pd.concat(station_frames, ignore_index=True, sort=False)
-            if "device_id" in stations.columns:
+            # Keep every deployment (project_system_record_id). Deduping on
+            # device_id wrongly collapses redeployments of the same AudioMoth /
+            # camera onto a single row. Fall back to device_id only when PSR is
+            # missing (e.g. sparse station tables without that column).
+            if "project_system_record_id" in stations.columns:
+                stations = stations.drop_duplicates(
+                    subset=["project_system_record_id"], keep="first"
+                )
+            elif "device_id" in stations.columns:
                 stations = stations.drop_duplicates(subset=["device_id"], keep="first")
         else:
             stations = _empty_stations_frame()
@@ -442,9 +450,13 @@ def station_summary_table(
     if start_col in df.columns and end_col in df.columns:
         df[start_col] = pd.to_datetime(df[start_col], errors="coerce")
         df[end_col] = pd.to_datetime(df[end_col], errors="coerce")
-        sensor_days = (df[end_col] - df[start_col]).dt.days.fillna(0).clip(lower=0)
+        # Fractional days (not .dt.days truncation): short bioacoustic windows
+        # of ~36 h were previously counted as 1 or even 0 sensor days.
+        sensor_days = (
+            (df[end_col] - df[start_col]).dt.total_seconds().div(86400).fillna(0).clip(lower=0)
+        )
     else:
-        sensor_days = pd.Series([0] * len(df), index=df.index, dtype="int64")
+        sensor_days = pd.Series([0] * len(df), index=df.index, dtype="float64")
 
     if "record_count" in df.columns:
         records = pd.to_numeric(df["record_count"], errors="coerce").fillna(0)

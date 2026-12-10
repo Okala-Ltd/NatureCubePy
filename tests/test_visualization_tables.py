@@ -54,6 +54,38 @@ def test_station_map_uses_bounded_sizes(monkeypatch):
         plt.close(fig)
 
 
+def test_station_map_nested_sizes_when_not_scaled_by_records(monkeypatch):
+    monkeypatch.setattr(vt, "_add_satellite_basemap", lambda *args, **kwargs: True)
+    monkeypatch.setattr(vt, "_load_okala_logo", lambda *args, **kwargs: None)
+
+    stations = pd.DataFrame(
+        _build_station_rows("A", 3, 12.10, -0.10, measurement_type="camera")
+        + _build_station_rows("B", 37, 12.15, -0.15, measurement_type="bioacoustic")
+        + _build_station_rows("C", 1789, 12.20, -0.20, measurement_type="eDNA")
+    )
+
+    fig = vt.station_map(stations, size_by_records=False, marker_size=88.0)
+
+    try:
+        ax = fig.axes[0]
+        sizes = np.concatenate(
+            [
+                collection.get_sizes()
+                for collection in ax.collections
+                if hasattr(collection, "get_sizes") and collection.get_sizes().size > 0
+            ]
+        )
+        expected = {
+            float(vt.SENSOR_MARKER_SIZES["Camera"]),
+            float(vt.SENSOR_MARKER_SIZES["Bioacoustic"]),
+            float(vt.SENSOR_MARKER_SIZES["eDNA"]),
+        }
+        assert set(np.round(sizes, 6)) == expected
+        assert vt.SENSOR_COLORS["Bioacoustic"] == "#DDA0DD"
+    finally:
+        plt.close(fig)
+
+
 def test_station_map_legend_layout_follows_aspect():
     assert vt._station_map_legend_layout(1000, 1000) == "side"
     assert vt._station_map_legend_layout(1000, 2000) == "side"

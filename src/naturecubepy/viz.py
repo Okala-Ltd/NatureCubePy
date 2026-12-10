@@ -37,8 +37,15 @@ from naturecubepy.schema import IUCN_CATEGORY_BY_KEY, IUCN_CATEGORY_ORDER
 
 SENSOR_COLORS = {
     "Camera": "#AEF8C1",
-    "Bioacoustic": "#F8F5E4",
+    "Bioacoustic": "#DDA0DD",  # document plum / pink (same as Aves)
     "eDNA": "#67ECB5",
+}
+# Fixed marker areas for the combined multi-sensor map so colocated
+# sensors remain visible as nested circles (draw larger types first).
+SENSOR_MARKER_SIZES = {
+    "Camera": 170,
+    "Bioacoustic": 78,
+    "eDNA": 115,
 }
 
 # Core Okala palette.
@@ -514,7 +521,7 @@ def _format_lat(lat: float) -> str:
 
 
 def _add_lonlat_ticks(ax, *, font_family: str = "DejaVu Sans", color: str = "#111111") -> None:
-    """Draw lon/lat tick labels around a Web Mercator map frame."""
+    """Draw WGS84 lon/lat ticks outside a Web Mercator map frame."""
     x0, x1 = ax.get_xlim()
     y0, y1 = ax.get_ylim()
     to_lonlat = Transformer.from_crs(3857, 4326, always_xy=True)
@@ -546,27 +553,30 @@ def _add_lonlat_ticks(ax, *, font_family: str = "DejaVu Sans", color: str = "#11
     tick_kw = dict(color=color, linewidth=0.8, clip_on=False, zorder=6)
     label_kw = dict(fontsize=7, color=color, fontfamily=font_family, clip_on=False)
 
-    # Bottom / top longitude ticks
+    # Outward tick length in data coords; labels sit against the tick tip.
+    dy = (y1 - y0) * 0.02
+    dx = (x1 - x0) * 0.02
+    label_pad = 1.05
+
+    # Bottom / top longitude ticks (pointing outside the frame).
     for lon in lon_ticks:
         x, _ = to_merc.transform(lon, (lat_min + lat_max) / 2)
         if not (x0 <= x <= x1):
             continue
-        dy = (y1 - y0) * 0.012
-        ax.plot([x, x], [y0, y0 + dy], **tick_kw)
-        ax.plot([x, x], [y1 - dy, y1], **tick_kw)
-        ax.text(x, y0 - dy * 1.8, _format_lon(lon), ha="center", va="top", **label_kw)
-        ax.text(x, y1 + dy * 1.8, _format_lon(lon), ha="center", va="bottom", **label_kw)
+        ax.plot([x, x], [y0, y0 - dy], **tick_kw)
+        ax.plot([x, x], [y1, y1 + dy], **tick_kw)
+        ax.text(x, y0 - dy * label_pad, _format_lon(lon), ha="center", va="top", **label_kw)
+        ax.text(x, y1 + dy * label_pad, _format_lon(lon), ha="center", va="bottom", **label_kw)
 
-    # Left / right latitude ticks
+    # Left / right latitude ticks (pointing outside the frame).
     for lat in lat_ticks:
         _, y = to_merc.transform((lon_min + lon_max) / 2, lat)
         if not (y0 <= y <= y1):
             continue
-        dx = (x1 - x0) * 0.012
-        ax.plot([x0, x0 + dx], [y, y], **tick_kw)
-        ax.plot([x1 - dx, x1], [y, y], **tick_kw)
-        ax.text(x0 - dx * 1.8, y, _format_lat(lat), ha="right", va="center", **label_kw)
-        ax.text(x1 + dx * 1.8, y, _format_lat(lat), ha="left", va="center", **label_kw)
+        ax.plot([x0, x0 - dx], [y, y], **tick_kw)
+        ax.plot([x1, x1 + dx], [y, y], **tick_kw)
+        ax.text(x0 - dx * label_pad, y, _format_lat(lat), ha="right", va="center", **label_kw)
+        ax.text(x1 + dx * label_pad, y, _format_lat(lat), ha="left", va="center", **label_kw)
 
 
 def _axes_frac_per_inch(ax) -> tuple[float, float]:
@@ -750,13 +760,20 @@ def _station_map_legend_layout(span_x: float, span_y: float) -> str:
     return "bottom" if (span_x / span_y) >= _WIDE_MAP_ASPECT else "side"
 
 
-def _map_meta_lines() -> list[str]:
-    return [
-        "Coordinate system: EPSG:3857",
-        "Basemap: Esri World Imagery",
-        "Data: Okala / NatureCube",
-        f"Date: {date.today().strftime('%b %Y')}",
-    ]
+def _map_meta_lines(*, client: str | None = None) -> list[str]:
+    lines = []
+    if client:
+        lines.append(f"Client: {client}")
+    lines.extend(
+        [
+            "Projection: Web Mercator (EPSG:3857)",
+            "Grid: WGS84 (EPSG:4326)",
+            "Basemap: Esri World Imagery",
+            "Data: Okala / NatureCube",
+            f"Date: {date.today().strftime('%b %Y')}",
+        ]
+    )
+    return lines
 
 
 def _draw_station_map_sidebar(
@@ -770,6 +787,9 @@ def _draw_station_map_sidebar(
     map_ax=None,
     panel_top: float = 1.0,
     panel_bottom: float = 0.0,
+    client: str | None = None,
+    show_size_legend: bool = True,
+    boundary_label: str = "Project boundary",
 ) -> None:
     """Vertical legend panel on the Okala dark ground, aligned to the map frame.
 
@@ -792,16 +812,16 @@ def _draw_station_map_sidebar(
         img_h, img_w = logo_rgba.shape[:2]
         logo_h = (logo_w / fx) * (img_h / img_w) * fy
 
-    meta_lines = _map_meta_lines()
+    meta_lines = _map_meta_lines(client=client)
     meta_h = len(meta_lines) * 0.19 * fy
 
     scale_h = 0.075 * fy * 1.5 + 0.14 * fy + 0.50 * fy
+    size_legend_h = (0.30 * fy + row_h * 3) if show_size_legend else 0.0
     entries_h = (
         0.34 * fy
         + (row_h if has_boundary else 0.0)
         + row_h * len(types_present)
-        + 0.30 * fy
-        + row_h * 3
+        + size_legend_h
     )
     needed = pad + logo_h + 0.28 * fy + entries_h + 0.34 * fy + scale_h + 0.40 * fy + meta_h + pad
 
@@ -845,22 +865,39 @@ def _draw_station_map_sidebar(
 
     if has_boundary:
         ax.plot([left, left + chip_w], [y, y], color=PANEL_TEXT, linewidth=2.4, solid_capstyle="butt", zorder=3)
-        ax.text(label_x, y, "Project boundary", fontsize=9, color=PANEL_TEXT, va="center")
+        ax.text(label_x, y, boundary_label, fontsize=9, color=PANEL_TEXT, va="center")
         y -= row_h
 
     for sensor in types_present:
         color = color_map.get(sensor, LOGO_MINT)
-        ax.scatter([left + chip_w / 2], [y], s=62, c=[color], edgecolors="#1f2933", linewidths=0.8, zorder=3)
+        chip_s = 62
+        if len(types_present) > 1 and not show_size_legend:
+            chip_s = max(
+                28,
+                min(
+                    95,
+                    SENSOR_MARKER_SIZES.get(_canonical_measurement_type(sensor), 100) * 0.45,
+                ),
+            )
+        ax.scatter([left + chip_w / 2], [y], s=chip_s, c=[color], edgecolors="#1f2933", linewidths=0.8, zorder=3)
         ax.text(label_x, y, str(sensor), fontsize=9, color=PANEL_TEXT, va="center")
         y -= row_h
 
-    y -= 0.30 * fy
-    ax.text(left, y, "Record count", fontsize=9, fontweight="bold", color=PANEL_ACCENT, va="center")
-    y -= row_h
-    for size, label in [(20, "Low"), (55, "Medium"), (110, "High")]:
-        ax.scatter([left + chip_w / 2], [y], s=size, c=[LOGO_MINT], edgecolors="#1f2933", linewidths=0.7, zorder=3)
-        ax.text(label_x, y, label, fontsize=8, color=PANEL_TEXT, va="center")
+    if show_size_legend:
+        # Match the plotted sensor colour when the map shows a single type
+        # (e.g. pink for bioacoustics); mint otherwise for mixed maps.
+        size_color = (
+            color_map.get(types_present[0], LOGO_MINT)
+            if len(types_present) == 1
+            else LOGO_MINT
+        )
+        y -= 0.30 * fy
+        ax.text(left, y, "Record count", fontsize=9, fontweight="bold", color=PANEL_ACCENT, va="center")
         y -= row_h
+        for size, label in [(20, "Low"), (55, "Medium"), (110, "High")]:
+            ax.scatter([left + chip_w / 2], [y], s=size, c=[size_color], edgecolors="#1f2933", linewidths=0.7, zorder=3)
+            ax.text(label_x, y, label, fontsize=8, color=PANEL_TEXT, va="center")
+            y -= row_h
 
     # Scale bar first, so the north arrow can be centred on the drawn bar. The
     # pair is centred in whatever space is left above the source metadata.
@@ -905,6 +942,9 @@ def _draw_station_map_footer(
     map_ax=None,
     panel_left: float = 0.0,
     panel_right: float = 1.0,
+    client: str | None = None,
+    show_size_legend: bool = True,
+    boundary_label: str = "Project boundary",
 ) -> None:
     """Horizontal legend strip under a wide map, aligned to the map frame.
 
@@ -967,11 +1007,20 @@ def _draw_station_map_footer(
     label_x = x + chip_w + 0.04
     if has_boundary:
         ax.plot([x, x + chip_w], [y, y], color=PANEL_TEXT, linewidth=2.2, solid_capstyle="butt", zorder=3)
-        ax.text(label_x, y, "Project boundary", fontsize=8, color=PANEL_TEXT, va="center")
+        ax.text(label_x, y, boundary_label, fontsize=8, color=PANEL_TEXT, va="center")
         y -= row_h
     for sensor in types_present:
         color = color_map.get(sensor, LOGO_MINT)
-        ax.scatter([x + chip_w / 2], [y], s=52, c=[color], edgecolors="#1f2933", linewidths=0.8, zorder=3)
+        chip_s = 52
+        if len(types_present) > 1 and not show_size_legend:
+            chip_s = max(
+                24,
+                min(
+                    85,
+                    SENSOR_MARKER_SIZES.get(_canonical_measurement_type(sensor), 100) * 0.4,
+                ),
+            )
+        ax.scatter([x + chip_w / 2], [y], s=chip_s, c=[color], edgecolors="#1f2933", linewidths=0.8, zorder=3)
         ax.text(label_x, y, str(sensor), fontsize=8, color=PANEL_TEXT, va="center")
         y -= row_h
     legend_right = x + 1.55 * fx
@@ -979,18 +1028,24 @@ def _draw_station_map_footer(
     ax.plot([x, x], [bottom + 0.06, top - 0.06], color=PANEL_TEXT, alpha=0.25, linewidth=0.8, zorder=1)
     x += 0.12 * fx
 
-    # Record-count key.
-    y = top - 0.02
-    ax.text(x, y, "Record count", fontsize=9, fontweight="bold", color=PANEL_ACCENT, va="top")
-    y -= 0.34 * fy
-    label_x = x + chip_w + 0.04
-    for size, label in [(18, "Low"), (48, "Medium"), (95, "High")]:
-        ax.scatter([x + chip_w / 2], [y], s=size, c=[LOGO_MINT], edgecolors="#1f2933", linewidths=0.7, zorder=3)
-        ax.text(label_x, y, label, fontsize=8, color=PANEL_TEXT, va="center")
-        y -= row_h
-    x += 1.15 * fx + 0.14 * fx
-    ax.plot([x, x], [bottom + 0.06, top - 0.06], color=PANEL_TEXT, alpha=0.25, linewidth=0.8, zorder=1)
-    x += 0.12 * fx
+    # Record-count key (only when marker size encodes records).
+    if show_size_legend:
+        size_color = (
+            color_map.get(types_present[0], LOGO_MINT)
+            if len(types_present) == 1
+            else LOGO_MINT
+        )
+        y = top - 0.02
+        ax.text(x, y, "Record count", fontsize=9, fontweight="bold", color=PANEL_ACCENT, va="top")
+        y -= 0.34 * fy
+        label_x = x + chip_w + 0.04
+        for size, label in [(18, "Low"), (48, "Medium"), (95, "High")]:
+            ax.scatter([x + chip_w / 2], [y], s=size, c=[size_color], edgecolors="#1f2933", linewidths=0.7, zorder=3)
+            ax.text(label_x, y, label, fontsize=8, color=PANEL_TEXT, va="center")
+            y -= row_h
+        x += 1.15 * fx + 0.14 * fx
+        ax.plot([x, x], [bottom + 0.06, top - 0.06], color=PANEL_TEXT, alpha=0.25, linewidth=0.8, zorder=1)
+        x += 0.12 * fx
 
     # Scale bar + north arrow.
     if map_ax is not None:
@@ -1018,7 +1073,7 @@ def _draw_station_map_footer(
         x += 1.6 * fx
 
     # Metadata on the far right of the strip.
-    meta_lines = _map_meta_lines()
+    meta_lines = _map_meta_lines(client=client)
     meta_x = min(x, right - pad_x - 2.0 * fx)
     meta_y = top - 0.02
     for line in meta_lines:
@@ -1162,18 +1217,30 @@ def station_map(
     project_boundary: str | Path | gpd.GeoDataFrame | None = None,
     output_path: str | Path | None = None,
     logo_path: str | Path | None = None,
+    client: str | None = None,
+    size_by_records: bool = True,
+    marker_size: float = 100.0,
+    boundary_label: str = "Project boundary",
+    fit_extent_to_boundary: bool = True,
+    color_overrides: dict[str, object] | None = None,
 ):
     """Cartography-style sampling map for reports.
 
-    Layout matches Okala map products: satellite map with lon/lat edge ticks
-    and a legend panel on the Okala dark ground carrying the mint lockup,
-    sensor keys, north arrow, segmented scale bar, and source metadata.
+    Layout matches Okala map products: satellite map with lon/lat edge
+    coordinates (no axis titles) and a legend panel on the Okala dark ground
+    carrying the mint lockup, sensor keys, north arrow, segmented scale bar,
+    and source metadata. ``client`` is shown in the legend when provided.
 
     Wide maps (data aspect ≥ ``_WIDE_MAP_ASPECT``) place the legend under the
     map; otherwise the legend sits in a right-hand sidebar.
 
     ``logo_path`` defaults to the mint Okala lockup bundled with the package;
     pass a path to override it.
+
+    When ``size_by_records`` is False (used for the combined all-locations
+    map), marker size is fixed per sensor type via ``SENSOR_MARKER_SIZES``
+    so colocated sensors read as nested circles; the record-count size key
+    is omitted from the legend. A single-type map uses ``marker_size``.
     """
     def _no_stations_figure():
         fig, ax = plt.subplots(figsize=(10, 7), facecolor=PANEL_BG)
@@ -1217,14 +1284,27 @@ def station_map(
         gdf_plot["record_count"] = 1
     gdf_plot["record_count"] = pd.to_numeric(gdf_plot["record_count"], errors="coerce").fillna(1)
 
-    scale_size = make_size_scaler(gdf_plot["record_count"])
-    gdf_plot["plot_size"] = gdf_plot["record_count"].apply(scale_size)
+    if size_by_records:
+        scale_size = make_size_scaler(gdf_plot["record_count"])
+        gdf_plot["plot_size"] = gdf_plot["record_count"].apply(scale_size)
+    elif "measurement_type" in gdf_plot.columns and gdf_plot["measurement_type"].nunique(dropna=True) > 1:
+        gdf_plot["plot_size"] = gdf_plot["measurement_type"].map(
+            lambda t: float(
+                SENSOR_MARKER_SIZES.get(_canonical_measurement_type(t), marker_size)
+            )
+        )
+    else:
+        gdf_plot["plot_size"] = float(marker_size)
 
     types = sorted(gdf_plot["measurement_type"].fillna("Unknown").unique().tolist()) if "measurement_type" in gdf_plot.columns else ["Station"]
     # Use the light Okala brand tints so sensor types remain distinct while
     # retaining enough contrast over satellite imagery.
+    overrides = {str(k): v for k, v in (color_overrides or {}).items()}
     color_map = {
-        t: SENSOR_COLORS.get(_canonical_measurement_type(t), LOGO_MINT)
+        t: overrides.get(
+            str(t),
+            SENSOR_COLORS.get(_canonical_measurement_type(t), LOGO_MINT),
+        )
         for t in types
     }
 
@@ -1235,7 +1315,7 @@ def station_map(
             boundary_gdf = None
 
     minx, miny, maxx, maxy = gdf_plot.total_bounds
-    if boundary_gdf is not None:
+    if boundary_gdf is not None and fit_extent_to_boundary:
         bminx, bminy, bmaxx, bmaxy = boundary_gdf.total_bounds
         if np.isfinite([bminx, bminy, bmaxx, bmaxy]).all():
             minx = min(minx, bminx)
@@ -1258,7 +1338,7 @@ def station_map(
         margin_l, margin_r = 0.07, 0.07
         map_w_in = fig_w * (1.0 - margin_l - margin_r)
         map_h_in = map_w_in * (view_h / view_w)
-        footer_in = 1.05
+        footer_in = 1.30
         # Space for bottom lon labels between the map frame and the footer.
         label_gap_in = 0.28
         top_in = 0.32
@@ -1296,13 +1376,30 @@ def station_map(
         warnings.warn("Could not load satellite basemap; plotting without tiles.", stacklevel=2)
 
     if boundary_gdf is not None:
-        # Dark halo under a thick white line so the boundary reads over both
-        # bright and dark satellite imagery.
-        boundary_gdf.boundary.plot(ax=ax, color="#111111", linewidth=5.0, alpha=0.45, zorder=3)
-        boundary_gdf.boundary.plot(ax=ax, color="#ffffff", linewidth=2.8, zorder=4)
+        # Clip admin overlays to the map view so nation-scale layers do not
+        # dominate; project boundaries keep the thicker white outline.
+        if not fit_extent_to_boundary:
+            from shapely.geometry import box
+
+            view = box(minx - pad_x, miny - pad_y, maxx + pad_x, maxy + pad_y)
+            boundary_gdf = boundary_gdf[boundary_gdf.intersects(view)].copy()
+        admin_style = "department" in str(boundary_label).casefold()
+        if admin_style:
+            boundary_gdf.boundary.plot(ax=ax, color="#111111", linewidth=2.2, alpha=0.55, zorder=3)
+            boundary_gdf.boundary.plot(ax=ax, color="#F8F5E4", linewidth=1.1, alpha=0.95, zorder=4)
+        else:
+            # Dark halo under a thick white line so the boundary reads over both
+            # bright and dark satellite imagery.
+            boundary_gdf.boundary.plot(ax=ax, color="#111111", linewidth=5.0, alpha=0.45, zorder=3)
+            boundary_gdf.boundary.plot(ax=ax, color="#ffffff", linewidth=2.8, zorder=4)
 
     group_col = gdf_plot["measurement_type"].fillna("Unknown") if "measurement_type" in gdf_plot.columns else pd.Series(["Station"] * len(gdf_plot), index=gdf_plot.index)
-    for sensor, group in gdf_plot.groupby(group_col):
+    sensor_groups = list(gdf_plot.groupby(group_col, sort=False))
+    # Larger markers first so smaller sensor types remain visible when colocated.
+    sensor_groups.sort(
+        key=lambda item: -float(item[1]["plot_size"].iloc[0]) if len(item[1]) else 0.0
+    )
+    for z, (sensor, group) in enumerate(sensor_groups):
         ax.scatter(
             group.geometry.x,
             group.geometry.y,
@@ -1311,13 +1408,14 @@ def station_map(
             edgecolors="#1f2933",
             linewidths=0.8,
             alpha=0.9,
-            zorder=5,
+            zorder=5 + z,
             label=str(sensor),
         )
 
-    # Ticks and frame carry the panel's cream, since the labels sit outside the
-    # frame on the dark ground.
+    # Lon/lat edge coordinates only — no axis titles (e.g. Longitude/Latitude).
     _add_lonlat_ticks(ax, color=PANEL_TEXT)
+    ax.set_xlabel("")
+    ax.set_ylabel("")
 
     ax.set_aspect("equal")
     ax.set_facecolor(PANEL_BG)
@@ -1340,7 +1438,7 @@ def station_map(
         # up under the drawn map frame (room for lon labels).
         fig_h = fig.get_size_inches()[1]
         label_gap = 0.28 / fig_h
-        footer_h = min(leg_pos.height, 1.05 / fig_h)
+        footer_h = min(leg_pos.height, 1.30 / fig_h)
         new_y1 = map_pos.y0 - label_gap
         new_y0 = max(0.0, new_y1 - footer_h)
         ax_leg.set_position([0.0, new_y0, 1.0, new_y1 - new_y0])
@@ -1360,6 +1458,9 @@ def station_map(
         logo_rgba=logo_rgba,
         title="Legend",
         map_ax=ax,
+        client=client,
+        show_size_legend=size_by_records,
+        boundary_label=boundary_label,
     )
     if layout == "bottom":
         _draw_station_map_footer(
@@ -1474,97 +1575,6 @@ def station_explorer(
     return m
 
 
-# Deployment spans are plotted against a single reference year so that seasons
-# from different years sit on a shared month axis. 2000 is a leap year, so a
-# 29 February never has to be moved.
-_PLOT_YEAR = 2000
-
-
-def _split_spans_by_year(
-    starts: pd.Series,
-    ends: pd.Series,
-) -> pd.DataFrame:
-    """
-    Cut each start/end span into one piece per calendar year it covers.
-
-    Parameters
-    ----------
-    starts, ends:
-        Matching series of span bounds.
-
-    Returns
-    -------
-    A frame of one row per piece, with the calendar year it belongs to, the
-    bounds mapped onto the shared reference year, and flags marking whether the
-    piece carries the real start and end of the span.
-    """
-
-    def to_plot_year(stamp):
-        return pd.Timestamp(
-            year=_PLOT_YEAR,
-            month=stamp.month,
-            day=stamp.day,
-        )
-
-
-    pieces = []
-
-    for start, end in zip(starts, ends):
-
-        for year in range(start.year, end.year + 1):
-
-            year_opens = pd.Timestamp(
-                year=year,
-                month=1,
-                day=1,
-            )
-
-            # Held one second short of midnight so a span ending on 31 December
-            # is not mistaken for one carrying on into the next year.
-            year_closes = pd.Timestamp(
-                year=year,
-                month=12,
-                day=31,
-                hour=23,
-                minute=59,
-                second=59,
-            )
-
-            piece_start = max(start, year_opens)
-            piece_end = min(end, year_closes)
-
-            pieces.append({
-                "year": year,
-                "start_plot": to_plot_year(piece_start),
-                "end_plot": to_plot_year(piece_end),
-                "carries_start": piece_start == start,
-                "carries_end": piece_end == end,
-            })
-
-
-    return (
-        pd.DataFrame(
-            pieces,
-            columns=[
-                "year",
-                "start_plot",
-                "end_plot",
-                "carries_start",
-                "carries_end",
-            ],
-        )
-        .astype({
-            "year": int,
-            "start_plot": "datetime64[ns]",
-            "end_plot": "datetime64[ns]",
-            "carries_start": bool,
-            "carries_end": bool,
-        })
-        .sort_values(["year", "start_plot"])
-        .reset_index(drop=True)
-    )
-
-
 def camera_activity_timeline(
     df: pd.DataFrame,
     *,
@@ -1574,17 +1584,20 @@ def camera_activity_timeline(
     figsize=(8.5, 5),
     save_path: str | Path | None = None,
     font_family="Arial",
-    marker_size=36,
+    marker_size=24,
     day_lines=True,
-    font_size=12
+    font_size=11
 ):
     """
     Plot camera deployment activity timeline.
 
-    Deployments share one month axis so seasons can be compared, and are
-    stacked into a shaded band per calendar year. A deployment running over New
-    Year is cut at the boundary and appears in both bands, with an arrow in the
-    margin pointing to the band holding the rest of it.
+    Classic Gantt layout: one horizontal bar per sampling location on a
+    continuous calendar axis. Prefer location / deployment identifiers over
+    ``device_id`` so reused hardware does not collapse into a single bar
+    spanning every site it visited. The x-axis runs from the earliest
+    deployment start (left) to the latest deployment end (right). Shaded year
+    bands and year labels are always drawn (including single-year spans); New
+    Year dividers appear when the window crosses a year boundary.
 
     Parameters
     ----------
@@ -1592,7 +1605,11 @@ def camera_activity_timeline(
         Camera deployment dataframe.
 
     id_col:
-        Camera identifier column.
+        Location / deployment identifier column. When omitted, prefers
+        ``feature_name`` / ``parcel_id`` / ``Parcel_id``, then ``feature_id``,
+        ``project_system_record_id``, ``station_name``, and only falls back to
+        ``device_id``. Each input row remains its own timeline bar (redeployments
+        at the same parcel are not merged into one min–max window).
 
     start_cols:
         Candidate start timestamp columns.
@@ -1604,7 +1621,8 @@ def camera_activity_timeline(
         Marker area for the start/end points.
 
     day_lines:
-        Draw a faint vertical line on every day covered by a deployment.
+        Draw a faint vertical line on every day covered by a deployment when
+        the plotted span is short enough to stay readable.
 
     Returns
     -------
@@ -1622,7 +1640,6 @@ def camera_activity_timeline(
         "project_system_record_end_timestamp",
     ]
 
-
     if df.empty:
         fig, ax = plt.subplots(figsize=figsize)
         ax.text(
@@ -1636,16 +1653,18 @@ def camera_activity_timeline(
         ax.axis("off")
         return fig, pd.DataFrame()
 
-
     work = df.copy()
-
 
     id_col = id_col or next(
         (
             c for c in [
-                "device_id",
-                "station_name",
+                "feature_name",
+                "parcel_id",
+                "Parcel_id",
                 "feature_id",
+                "project_system_record_id",
+                "station_name",
+                "device_id",
             ]
             if c in work.columns
         ),
@@ -1655,55 +1674,28 @@ def camera_activity_timeline(
     if id_col is None:
         raise KeyError("No camera identifier column found")
 
-
-    start_cols = [
-        c for c in start_cols
-        if c in work.columns
-    ]
-
-    end_cols = [
-        c for c in end_cols
-        if c in work.columns
-    ]
+    start_cols = [c for c in start_cols if c in work.columns]
+    end_cols = [c for c in end_cols if c in work.columns]
 
     if not start_cols or not end_cols:
         raise KeyError("Missing timestamp columns")
 
-
     def coalesce_dates(cols):
-        out = pd.Series(
-            pd.NaT,
-            index=work.index,
-        )
-
+        out = pd.Series(pd.NaT, index=work.index)
         for col in cols:
             out = out.fillna(
-                pd.to_datetime(
-                    work[col],
-                    errors="coerce",
-                    utc=True,
-                )
+                pd.to_datetime(work[col], errors="coerce", utc=True)
                 .dt.tz_localize(None)
             )
-
         return out
-
 
     work["start"] = coalesce_dates(start_cols)
     work["end"] = coalesce_dates(end_cols)
 
-
-    work = work.dropna(
-        subset=[id_col]
-    )
-
+    work = work.dropna(subset=[id_col])
     work["start"] = work["start"].fillna(work["end"])
     work["end"] = work["end"].fillna(work["start"])
-
-    work = work.dropna(
-        subset=["start", "end"]
-    )
-
+    work = work.dropna(subset=["start", "end"])
 
     work[["start", "end"]] = pd.DataFrame(
         {
@@ -1713,168 +1705,85 @@ def camera_activity_timeline(
         index=work.index,
     )
 
-
+    # One bar per deployment row. Do not min/max-aggregate by location id —
+    # that would glue sequential redeployments at the same parcel into one bar.
+    dedupe_cols = [id_col, "start", "end"]
+    if "project_system_record_id" in work.columns:
+        dedupe_cols = ["project_system_record_id"]
     timeline = (
-        work.groupby(id_col)
-        .agg(
-            start=("start", "min"),
-            end=("end", "max"),
+        work.loc[:, [c for c in [id_col, "start", "end", "project_system_record_id"] if c in work.columns]]
+        .drop_duplicates(subset=dedupe_cols, keep="first")
+        .sort_values(["start", "end", id_col])
+        .loc[:, [id_col, "start", "end"]]
+        .reset_index(drop=True)
+    )
+
+    if timeline.empty:
+        fig, ax = plt.subplots(figsize=figsize)
+        ax.text(
+            0.5,
+            0.5,
+            "No camera records available",
+            ha="center",
+            va="center",
+            transform=ax.transAxes,
         )
-        .reset_index()
-    )
+        ax.axis("off")
+        return fig, timeline
 
+    n = len(timeline)
+    y = np.arange(n, dtype=float)
 
-    timeline["year"] = (
-        timeline["start"]
-        .dt.year
-        .astype(int)
-    )
+    # Exact deployment window: earliest start on the left, latest end on the right.
+    xlim_left = pd.Timestamp(timeline["start"].min())
+    xlim_right = pd.Timestamp(timeline["end"].max())
+    if xlim_right <= xlim_left:
+        xlim_right = xlim_left + pd.Timedelta(hours=1)
+    span_days = max((xlim_right - xlim_left).total_seconds() / 86400.0, 1.0)
 
-
-    timeline["year_start"] = pd.to_datetime(
-        timeline["year"].astype(str) + "-01-01"
-    )
-
-    timeline["year_end"] = pd.to_datetime(
-        timeline["year"].astype(str) + "-12-31"
-    )
-
-
-    timeline["start_plot"] = pd.to_datetime(
-        "2000-"
-        + timeline["start"]
-        .dt.strftime("%m-%d")
-    )
-
-    timeline["end_plot"] = pd.to_datetime(
-        "2000-"
-        + timeline["end"]
-        .dt.strftime("%m-%d")
-    )
-
-
-    # Everything is drawn on one calendar year so seasons line up, which leaves
-    # nowhere to put a deployment that runs over New Year. Each one is cut at
-    # the year boundary instead and every piece is stacked in the band of the
-    # year it actually ran in, so a winter deployment reads as a row closing out
-    # December and a row opening January in the band above.
-    segments = _split_spans_by_year(
-        timeline["start"],
-        timeline["end"],
-    )
-
-
-    year_opens = pd.Timestamp(
-        year=_PLOT_YEAR,
-        month=1,
-        day=1,
-    )
-
-    year_closes = pd.Timestamp(
-        year=_PLOT_YEAR,
-        month=12,
-        day=31,
-    )
-
-
-    years = sorted(
-        segments["year"].unique()
-    )
-
-
-    # ---- stack rows ----
-    y = np.zeros(len(segments))
-
-    centers = {}
-    cursor = 0
-
-    # An empty slot between bands keeps the year labels apart when a year only
-    # holds one or two deployments.
-    gap = 1
-
-
-    for year in years:
-
-        idx = segments.index[
-            segments["year"] == year
-        ]
-
-        values = cursor + np.arange(len(idx))
-
-        y[idx] = values
-        centers[year] = values.mean()
-
-        cursor = values.max() + gap + 1
-
-
-    # Height follows the number of stacked rows so bars stay a sensible
-    # thickness once they are drawn edge to edge.
-    total_slots = max(int(cursor), 1)
-
-    fig_height = float(
-        np.clip(
-            total_slots * 0.18 + 1.5,
-            3.0,
-            22.0,
-        )
-    )
-
+    fig_height = float(np.clip(n * 0.11 + 1.15, 2.4, 16.0))
     fig, ax = plt.subplots(
         figsize=(figsize[0], fig_height),
         facecolor="white",
     )
 
-
-    # Light palette colours carry the year bands and dark ones the bars, so
-    # every fill is an exact hex with no transparency.
+    years = list(range(xlim_left.year, xlim_right.year + 1))
     band_cycle = [
         CORE_PALETTE[2],  # cream
         CORE_PALETTE[1],  # pale mint
         CORE_PALETTE[4],  # mint
     ]
 
-    bar_cycle = [
-        CORE_PALETTE[0],  # deep teal
-        CORE_PALETTE[3],  # slate
-    ]
-
-    band_colors = {
-        year: band_cycle[i % len(band_cycle)]
-        for i, year in enumerate(years)
-    }
-
-    bar_colors = {
-        year: bar_cycle[i % len(bar_cycle)]
-        for i, year in enumerate(years)
-    }
-
-
-    for year in years:
-
-        idx = segments.index[
-            segments["year"] == year
-        ]
-
-        ax.axhspan(
-            y[idx].min() - 0.5,
-            y[idx].max() + 0.5,
-            color=band_colors[year],
+    # Soft vertical year bands for every year present (including a single year),
+    # plus New Year dividers when the span crosses a year boundary.
+    for i, year in enumerate(years):
+        left = max(pd.Timestamp(year=year, month=1, day=1), xlim_left)
+        right = min(pd.Timestamp(year=year + 1, month=1, day=1), xlim_right)
+        if right <= left:
+            continue
+        ax.axvspan(
+            left,
+            right,
+            color=band_cycle[i % len(band_cycle)],
             zorder=0,
         )
+    for year in years[1:]:
+        boundary = pd.Timestamp(year=year, month=1, day=1)
+        if xlim_left < boundary < xlim_right:
+            ax.axvline(
+                boundary,
+                color=CORE_PALETTE[0],
+                linewidth=1.1,
+                linestyle="-",
+                zorder=1,
+            )
 
-
-    if day_lines:
-
+    if day_lines and span_days <= 120:
         tracked_days = sorted({
             day
-            for start, end in zip(
-                segments["start_plot"],
-                segments["end_plot"],
-            )
-            for day in pd.date_range(start, end, freq="D")
+            for start, end in zip(timeline["start"], timeline["end"])
+            for day in pd.date_range(start.normalize(), end.normalize(), freq="D")
         })
-
-        # White reads as a light line against all three band colours.
         for day in tracked_days:
             ax.axvline(
                 day,
@@ -1883,202 +1792,144 @@ def camera_activity_timeline(
                 zorder=1,
             )
 
+    starts = mdates.date2num(timeline["start"])
+    ends = mdates.date2num(timeline["end"])
+    # Keep bar length equal to the real span so end markers sit on the bar tip.
+    # Only same-instant deployments get a tiny nub (1 hour), never a full day.
+    widths = np.maximum(ends - starts, 1.0 / 24.0)
 
-    starts = mdates.date2num(segments["start_plot"])
-    ends = mdates.date2num(segments["end_plot"])
+    ax.barh(
+        y,
+        widths,
+        left=starts,
+        height=0.42,
+        color=CORE_PALETTE[0],
+        edgecolor="white",
+        linewidth=0.7,
+        zorder=2,
+    )
 
-    # date2num is in days, so a same-day deployment still gets a visible bar.
-    widths = np.maximum(ends - starts, 1.0)
-
-
-    for year in years:
-
-        mask = (segments["year"] == year).to_numpy()
-
-        ax.barh(
-            y[mask],
-            widths[mask],
-            left=starts[mask],
-            height=0.8,
-            color=bar_colors[year],
-            edgecolor="white",
-            linewidth=1.0,
-            zorder=2,
-        )
-
-
-    # Only the pieces holding the real bounds get a dot, so a bar cut at the
-    # year boundary is not read as a deployment that stopped on 31 December.
-    carries_start = segments["carries_start"].to_numpy()
-    carries_end = segments["carries_end"].to_numpy()
-
-    # Contrasting hues with a dark outline so both stay readable wherever they
-    # land, on a dark bar or on a light year band.
     ax.scatter(
-        starts[carries_start],
-        y[carries_start],
+        starts,
+        y,
         s=marker_size,
         color="#76EEC6",
         edgecolor="#093939",
         linewidth=1.0,
         zorder=3,
-        label="Start",
+        clip_on=False,
     )
-
     ax.scatter(
-        ends[carries_end],
-        y[carries_end],
+        ends,
+        y,
         s=marker_size,
         color="#DDA0DD",
         edgecolor="#093939",
         linewidth=1.0,
         zorder=3,
-        label="End",
+        clip_on=False,
     )
 
+    ax.set_ylim(y.min() - 0.5, y.max() + 0.5)
+    ax.set_xlim(xlim_left, xlim_right)
 
-    # Arrows in the axis margin point at the band holding the rest of the
-    # deployment: one running out of December reappears in the band above.
-    carry_over = [
-        (~carries_end, ">", mdates.date2num(year_closes) + 3.0),
-        (~carries_start, "<", mdates.date2num(year_opens) - 3.0),
-    ]
-
-    carry_label = "Crosses year"
-
-    for mask, marker, position in carry_over:
-
-        if not mask.any():
-            continue
-
-        ax.scatter(
-            np.full(int(mask.sum()), position),
-            y[mask],
-            s=marker_size,
-            marker=marker,
-            color=CORE_PALETTE[3],
-            edgecolor="#093939",
-            linewidth=0.8,
-            zorder=3,
-            label=carry_label,
+    # Tick strategy: years as the main landmarks on long spans; months/days when short.
+    if span_days <= 45:
+        ax.xaxis.set_major_locator(
+            mdates.DayLocator(interval=max(1, int(span_days) // 8 or 1))
         )
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%d %b"))
+        ax.xaxis.set_minor_locator(mdates.DayLocator())
+        xlabel = "Date"
+        tick_rotation = 45
+        tick_ha = "right"
+    elif span_days <= 400:
+        ax.xaxis.set_major_locator(mdates.MonthLocator())
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%b"))
+        ax.xaxis.set_minor_locator(mdates.MonthLocator())
+        xlabel = "Date"
+        tick_rotation = 45
+        tick_ha = "right"
+    else:
+        ax.xaxis.set_major_locator(mdates.YearLocator())
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
+        ax.xaxis.set_minor_locator(mdates.MonthLocator())
+        xlabel = "Year"
+        tick_rotation = 0
+        tick_ha = "center"
 
-        carry_label = None
+    # Pin the axis ends to the real deployment bounds even if a locator
+    # would otherwise favour round year/month ticks outside the window.
+    ax.set_xlim(xlim_left, xlim_right)
 
-
-    for year in years:
-
-        ax.text(
-            -0.012,
-            centers[year],
-            str(year),
-            transform=ax.get_yaxis_transform(),
-            ha="right",
-            va="center",
-            fontsize=11,
-            fontweight="bold",
-            fontfamily=font_family,
-            zorder=4,
-        )
-
-
-    # Pad the year so neither a marker sitting on 1 Jan or 31 Dec nor a
-    # crosses-year arrow in the margin is clipped by the edge of the axes.
-    axis_pad = pd.Timedelta(days=7)
-
-    ax.set_xlim(
-        year_opens - axis_pad,
-        year_closes + axis_pad,
-    )
-
-    # Match the year bands exactly so no white strip shows above the x axis.
-    if len(y):
-        ax.set_ylim(
-            y.min() - 0.5,
-            y.max() + 0.5,
-        )
-
-
-    # Fixed ticks rather than a locator, so the padded limits do not add a
-    # thirteenth month at either end.
-    ax.set_xticks(
-        pd.date_range(
-            "2000-01-01",
-            "2000-12-01",
-            freq="MS",
-        )
-    )
-
-    ax.xaxis.set_major_formatter(
-        mdates.DateFormatter("%b")
-    )
-
+    # Bold year labels on a twin top axis for every year in view (including a
+    # single-year span). Long spans already use YearLocator on the bottom axis.
+    if span_days <= 400:
+        year_mids = []
+        year_labels = []
+        for year in years:
+            left = max(pd.Timestamp(year=year, month=1, day=1), xlim_left)
+            right = min(pd.Timestamp(year=year + 1, month=1, day=1), xlim_right)
+            if right <= left:
+                continue
+            year_mids.append(left + (right - left) / 2)
+            year_labels.append(str(year))
+        ax_top = ax.twiny()
+        ax_top.set_xlim(xlim_left, xlim_right)
+        ax_top.set_xticks(year_mids)
+        ax_top.set_xticklabels(year_labels)
+        ax_top.tick_params(axis="x", length=0, pad=2)
+        for tick in ax_top.get_xticklabels():
+            tick.set_fontsize(font_size + 1)
+            tick.set_fontfamily(font_family)
+            tick.set_fontweight("bold")
+            tick.set_color(CORE_PALETTE[0])
+        for side in ("top", "right", "left"):
+            ax_top.spines[side].set_visible(False)
+        ax_top.spines["bottom"].set_visible(False)
 
     ax.set_yticks([])
-    ax.set_xlabel("Month",
-                  fontsize=font_size,
-                  fontfamily=font_family)
-
+    ax.set_xlabel(xlabel, fontsize=font_size, fontfamily=font_family)
 
     for tick in ax.get_xticklabels():
-        tick.set_rotation(45)
-        tick.set_ha("right")
+        tick.set_rotation(tick_rotation)
+        tick.set_ha(tick_ha)
         tick.set_fontsize(font_size)
         tick.set_fontfamily(font_family)
 
-
     ax.grid(
         axis="x",
+        which="major",
         linestyle="--",
         color=CORE_PALETTE[3],
         linewidth=0.7,
     )
-
+    if span_days > 400:
+        ax.grid(
+            axis="x",
+            which="minor",
+            linestyle=":",
+            color=CORE_PALETTE[3],
+            linewidth=0.4,
+            alpha=0.5,
+        )
     ax.grid(False, axis="y")
     ax.set_axisbelow(True)
 
-
-    for side in [
-        "top",
-        "right",
-        "left",
-    ]:
+    for side in ("top", "right", "left"):
         ax.spines[side].set_visible(False)
-
-
-    # Anchored just outside the top right corner so it can never sit on top of
-    # a deployment that runs late in the year.
-    legend = ax.legend(
-        fontsize=font_size,
-        loc="lower right",
-        bbox_to_anchor=(1.0, 1.01),
-        ncol=3,
-        frameon=True,
-        facecolor="white",
-        edgecolor=CORE_PALETTE[3],
-        framealpha=1.0,
-    )
-
-    legend.set_zorder(5)
-
 
     plt.tight_layout()
 
-
     if save_path:
         save_path = Path(save_path)
-        save_path.parent.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
+        save_path.parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(
             save_path,
             dpi=300,
             bbox_inches="tight",
             facecolor="white",
         )
-
 
     return fig, timeline
 
@@ -2539,6 +2390,10 @@ def plot_top_species(
         ax.axis("off")
         return fig
 
+    class_display = {
+        "Mammalia": "Mammal",
+        "Aves": "Bird",
+    }
 
     fig, axes = plt.subplots(
         ncols=len(panels),
@@ -2547,7 +2402,8 @@ def plot_top_species(
     )
 
     axes = axes.flatten()
-
+    # Letters only make sense when comparing two or more class panels.
+    show_letters = bool(panel_letters) and len(panels) > 1
 
     for index, (ax, (class_name, data, color)) in enumerate(
         zip(
@@ -2586,7 +2442,7 @@ def plot_top_species(
         )
 
         ax.set_ylabel(
-            class_name,
+            class_display.get(class_name, class_name),
             fontfamily=font_family,
             fontsize=14,
             fontweight="bold",
@@ -2624,7 +2480,7 @@ def plot_top_species(
             alpha=0.4,
         )
 
-        if panel_letters:
+        if show_letters:
             # Above the panel, taking its x from the class name (y-axis label)
             # so the letter lines up with it however wide the species names are.
             ax.annotate(
@@ -3094,6 +2950,24 @@ def _edna_class_rank_summary(
     )
     return summary
 
+def _stacked_bar_layout(n_categories: int) -> tuple[float, float]:
+    """Return ``(bar_width, category_step)`` for compact stacked class bars.
+
+    Bars stay narrow, and category centres are packed closer than the default
+    matplotlib step of 1.0 so gaps (e.g. Mammalia–Aves) do not dominate.
+    """
+    n = max(0, int(n_categories))
+    if n <= 1:
+        return 0.22, 1.0
+    # ~0.08 data-unit gap between bar edges; bars about 1/4 of a default slot.
+    return 0.24, 0.32
+
+
+def _stacked_bar_width(n_categories: int) -> float:
+    """Narrower bars when few x-axis categories so 1–2 classes are not oversized."""
+    return _stacked_bar_layout(n_categories)[0]
+
+
 def _draw_stacked_class_bars(
     ax,
     pivot: pd.DataFrame,
@@ -3104,34 +2978,77 @@ def _draw_stacked_class_bars(
     font_family: str,
     y_tick_step: int,
     x_label_rotation: float,
+    show_frame: bool = False,
+    bar_width: float | None = None,
+    category_step: float | None = None,
+    edgecolor: str | None = None,
+    linewidth: float = 0.5,
 ) -> None:
-    """Draw class-indexed stacked bars (columns = stack segments, bottom → top)."""
-    bottom = np.zeros(len(pivot), dtype=float)
+    """Draw class-indexed stacked bars (columns = stack segments, bottom → top).
+
+    Default style matches the eDNA stacked figure: left y-axis spine only, no
+    outer box, class labels under each bar. When ``show_frame`` is True, draw a
+    full outer box. Pass ``edgecolor`` so light fills (e.g. IUCN Not Evaluated
+    white) remain visible. Bar width and category spacing shrink automatically
+    when there are few x-axis classes unless overridden.
+    """
+    default_width, default_step = _stacked_bar_layout(len(pivot.index))
+    width = float(bar_width) if bar_width is not None else default_width
+    step = float(category_step) if category_step is not None else default_step
+    n = len(pivot.index)
+    positions = np.arange(n, dtype=float) * step
+    labels = [str(label) for label in pivot.index]
+    bottom = np.zeros(n, dtype=float)
     for segment in pivot.columns:
         values = pivot[segment].to_numpy(dtype=float)
+        fill = colors.get(segment, "#bdbdbd")
+        # White / near-white IUCN fills need a stroke or they vanish on white.
+        segment_edge = edgecolor
+        if segment_edge is None and str(fill).lower() in {"#ffffff", "white", "#fff"}:
+            segment_edge = "#333333"
         ax.bar(
-            pivot.index,
+            positions,
             values,
             bottom=bottom,
-            color=colors.get(segment, "#bdbdbd"),
+            width=width,
+            color=fill,
+            edgecolor=segment_edge,
+            linewidth=linewidth if segment_edge else 0.0,
             label=segment,
             clip_on=False,
         )
         bottom += values
 
+    if n:
+        # Keep a wider data window than the packed bar cluster so bars read as
+        # narrow (tight xlim would stretch them across the axes again).
+        ax.set_xticks(positions)
+        ax.set_xticklabels(labels)
+        left = -0.55
+        right = max(float(n) - 0.35, float(positions[-1]) + 1.2)
+        ax.set_xlim(left, right)
+
     max_total = float(pivot.sum(axis=1).max()) if not pivot.empty else 0.0
     y_max = int(np.ceil(max_total / float(y_tick_step)) * y_tick_step) if max_total > 0 else y_tick_step
-    # Small lower padding preserves the bottom bar edge without showing an x-axis baseline.
-    y_lower_pad = max(0.8, float(y_tick_step) * 0.04)
-    ax.set_ylim(-y_lower_pad, y_max)
     ax.set_yticks(np.arange(0, y_max + 1, y_tick_step))
-    ax.spines["left"].set_bounds(0, y_max)
 
     ax.set_ylabel(ylabel, fontfamily=font_family)
     ax.set_xlabel("")
-    ax.spines["bottom"].set_visible(False)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
+    if show_frame:
+        ax.set_ylim(0, y_max)
+        for side in ("top", "right", "left", "bottom"):
+            ax.spines[side].set_visible(True)
+            ax.spines[side].set_color("#222222")
+            ax.spines[side].set_linewidth(0.9)
+    else:
+        # Small lower padding preserves the bottom bar edge without an x baseline.
+        y_lower_pad = max(0.8, float(y_tick_step) * 0.04)
+        ax.set_ylim(-y_lower_pad, y_max)
+        ax.spines["left"].set_bounds(0, y_max)
+        ax.spines["bottom"].set_visible(False)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
     ax.tick_params(axis="x", length=0, rotation=x_label_rotation, labelsize=9)
     ax.tick_params(axis="y", labelsize=9)
     for label in ax.get_xticklabels():
@@ -3325,7 +3242,7 @@ def plot_species_by_iucn(
     species_col: str = "species",
     class_col: str = "class",
     iucn_col: str = "iucn_redlist_status",
-    legend_title: str = "IUCN Red List status:",
+    legend_title: str = "IUCN Red List Status",
     font_family: str = "Arial",
     figsize: tuple[float, float] = (5.2, 3.2),
     y_tick_step: int | None = None,
@@ -3374,6 +3291,7 @@ def plot_species_by_iucn(
         font_family=font_family,
         y_tick_step=step,
         x_label_rotation=x_label_rotation,
+        edgecolor="#333333",
     )
     if return_summary:
         return fig, pivot
@@ -3851,6 +3769,7 @@ def save_all_figures(
     logo_path: str | Path | None = None,
     filename_prefix: str | None = None,
     group_col: str | None = None,
+    client: str | None = None,
 ) -> dict[str, str]:
     """Generate and save project figures using the plotters in this module.
 
@@ -3947,6 +3866,8 @@ def save_all_figures(
                     measurement_type="all",
                     project_boundary=group_boundaries[group],
                     logo_path=logo_path,
+                    client=client,
+                    size_by_records=(sensor != "all"),
                 )
             except Exception as exc:
                 _skip(_key(key), f"could not build sampling map for {sensor}{label} ({exc})")
